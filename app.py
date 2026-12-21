@@ -49,17 +49,23 @@ else:
         dati = None
     else:
         # sep=None riconosce da solo il separatore: virgola oppure punto e virgola (Excel in italiano)
-        dati = pd.read_csv(file, sep=None, engine="python")
-        dati.columns = [c.strip() for c in dati.columns]
+        try:
+            dati = pd.read_csv(file, sep=None, engine="python")
+        except Exception:
+            dati = pd.DataFrame()
+        dati.columns = [str(c).strip() for c in dati.columns]
         for c in ("prezzo_EUR_MWh", "fattore_capacita"):
             if c in dati.columns and not pd.api.types.is_numeric_dtype(dati[c]):        # numeri scritti con la virgola decimale
                 dati[c] = pd.to_numeric(dati[c].astype(str).str.replace(",", "."), errors="coerce")
         mancanti = {"prezzo_EUR_MWh", "fattore_capacita"} - set(dati.columns)
-        if mancanti:
+        if dati.empty:
+            st.sidebar.error("Il file è vuoto o non è una tabella CSV leggibile. Scarica il file di esempio dalla scheda Guida.")
+            dati = None
+        elif mancanti:
             st.sidebar.error("Nel file mancano le colonne: " + ", ".join(sorted(mancanti)))
             dati = None
         elif dati[["prezzo_EUR_MWh", "fattore_capacita"]].isna().any().any():
-            st.sidebar.error("Il file contiene celle vuote.")
+            st.sidebar.error("Il file contiene celle vuote o valori non numerici nelle colonne prezzo_EUR_MWh e fattore_capacita.")
             dati = None
         elif not dati["fattore_capacita"].between(0, 1).all():
             st.sidebar.error("Il fattore di capacità deve essere compreso tra 0 e 1.")
@@ -70,8 +76,11 @@ else:
 if dati is not None:
     if "ora" not in dati.columns:
         dati.insert(0, "ora", range(1, len(dati) + 1))
-    st.sidebar.caption(f"{len(dati)} ore · {len(dati) // 24} giorni interi · "
+    giorni = len(dati) // 24
+    st.sidebar.caption(f"{len(dati)} ore · {giorni} {'giorno intero' if giorni == 1 else 'giorni interi'} · "
                        f"prezzo medio {num(dati.prezzo_EUR_MWh.mean(), 1)} €/MWh")
+    if len(dati) % 24:
+        st.sidebar.warning(f"Il modello usa solo giorni interi: le ultime {len(dati) % 24} ore del file non vengono considerate.")
 
 st.sidebar.markdown("### 2 · Parametri")
 par = dict(PARAMETRI_ARTICOLO)
@@ -208,8 +217,11 @@ with schede[1]:
             if "avviso_solver" in kpi:
                 st.caption("Gurobi non è disponibile su questo computer (o la licenza è ridotta): il calcolo è stato svolto con HiGHS.")
             if kpi["stato_solver"] == "Infeasible":
-                st.error("Il problema è **inammissibile**: in alcuni giorni il vento non basta a garantire la fornitura minima. "
-                         "Attiva «Serbatoio pieno a inizio e fine periodo» oppure riduci la fornitura minima.")
+                D = par_usati["ore_domanda_giornaliera"] * (17.362 * par_usati["taglia_elettrolizzatore_MW"] + 9.66)
+                st.error(f"Il problema è **inammissibile**: in almeno un giorno non si riesce a produrre la fornitura minima "
+                         f"di {kg(D)} al giorno, con il vento disponibile e la potenza dell'elettrolizzatore. "
+                         "Riduci la fornitura minima, aumenta la potenza del parco eolico oppure attiva "
+                         "«Serbatoio pieno a inizio e fine periodo».")
             elif not kpi["soluzione_trovata"]:
                 st.error("Nel tempo disponibile il solver non ha trovato un piano ammissibile. Aumenta il tempo massimo.")
             else:
@@ -234,8 +246,9 @@ with schede[1]:
                           help="Ricavi da elettricità e idrogeno, meno acquisti dalla rete e costi di avviamento.")
                 k2.metric("Idrogeno consegnato", kg(kpi["idrogeno_kg"]),
                           f"minimo richiesto {kg(kpi['domanda_minima_kg'])}", delta_color="off")
-                quota = kpi["ricavo_idrogeno_EUR"] / (kpi["ricavo_elettricita_EUR"] + kpi["ricavo_idrogeno_EUR"])
-                k3.metric("Quota di ricavo dall'idrogeno", f"{quota:.0%}")
+                ricavi = kpi["ricavo_elettricita_EUR"] + kpi["ricavo_idrogeno_EUR"]
+                k3.metric("Quota di ricavo dall'idrogeno", f"{kpi['ricavo_idrogeno_EUR'] / ricavi:.0%}" if ricavi > 0 else "—",
+                          help="Ricavo dall'idrogeno diviso per i ricavi totali (non definita se i ricavi totali non sono positivi).")
                 k4.metric("Avviamenti", kpi["riaccensioni"], help="Passaggi da spento ad acceso, ciascuno con un costo di set-up.")
                 k5, k6, k7, k8 = st.columns(4)
                 k5.metric("Ore in produzione", kpi["ore_acceso"])
@@ -269,10 +282,15 @@ with schede[2]:
         anno = leggi(FILE["Danimarca 2019 · anno intero"])
         barra = st.progress(0.0, "Addestramento dei modelli di previsione…")
         tabella, metriche, alpha = prevedi(anno)
-        perdite, soglia = effetto_sulle_decisioni(anno, tabella, par, solver,
-                                                  avanzamento=lambda f, testo: barra.progress(f, testo))
+        try:
+            perdite, soglia = effetto_sulle_decisioni(anno, tabella, par, solver,
+                                                      avanzamento=lambda f, testo: barra.progress(f, testo))
+            st.session_state["previsione"] = (tabella, metriche, alpha, perdite, soglia)
+        except ValueError as e:
+            st.session_state.pop("previsione", None)
+            st.error(f"Analisi interrotta: {e}. Con questi parametri il problema è inammissibile: "
+                     "riduci la fornitura minima o aumenta la potenza del parco eolico.")
         barra.empty()
-        st.session_state["previsione"] = (tabella, metriche, alpha, perdite, soglia)
     if "previsione" in st.session_state:
         tabella, metriche, alpha, perdite, soglia = st.session_state["previsione"]
         st.markdown("**Qualità della previsione (periodo di test)**")
@@ -357,23 +375,28 @@ with schede[4]:
         v1, v2, v3 = st.columns([2, 1, 1])
         scelti = v1.multiselect("Prezzi dell'idrogeno da provare (€/kg)", [2.1, 3, 4, 5, 6, 7, 8, 10], [2.1, 4, 6, 8],
                                 format_func=lambda p: f"{num(p)} €/kg")
-        sec = v2.number_input("Secondi per prezzo", 10, 900, 60 if len(dati) > 24 * 31 else 20)
+        sec = v2.number_input("Secondi per prezzo", 10, 900, 120 if len(dati) > 24 * 31 else 20)
         v3.markdown(f"<br>Durata massima: circa {len(scelti) * sec / 60:.0f} min", unsafe_allow_html=True)
         if st.button("Esegui la verifica", type="primary", disabled=not scelti):
             CS = par["taglia_elettrolizzatore_MW"] * RESA * par["ore_serbatoio"]
             livello = CS if serbatoio_pieno else 0.0
-            righe, barra = [], st.progress(0.0)
+            righe, saltati, barra = [], [], st.progress(0.0)
             for i, ph in enumerate(sorted(scelti)):
                 barra.progress(i / len(scelti), f"Prezzo {num(ph)} €/kg…")
                 p_i = dict(par, prezzo_idrogeno_EUR_kg=ph)
                 r, k = ottimizza(dati, p_i, tempo_max_s=sec, livello_iniziale=livello, livello_finale_min=livello, solver=solver)
                 if not k["soluzione_trovata"]:
+                    saltati.append(num(ph))
                     continue
                 righe.append({"Prezzo idrogeno (€/kg)": ph, "Profitto (€)": k["profitto_EUR"],
                               "Idrogeno oltre il minimo (t)": (k["idrogeno_kg"] - k["domanda_minima_kg"]) / 1000,
                               "Ore in produzione": k["ore_acceso"], "Gap (%)": 100 * k["gap"]})
             barra.empty()
             st.session_state["pareggio"] = pd.DataFrame(righe)
+            st.session_state["pareggio_saltati"] = saltati
+        if st.session_state.get("pareggio_saltati"):
+            st.warning("Nessun piano ammissibile trovato per i prezzi (€/kg): " + ", ".join(st.session_state["pareggio_saltati"])
+                       + ". Il problema è inammissibile con questi parametri oppure serve più tempo per prezzo.")
         if "pareggio" in st.session_state and len(st.session_state["pareggio"]):
             tab = st.session_state["pareggio"]
             st.write("")

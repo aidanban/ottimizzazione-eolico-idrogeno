@@ -82,14 +82,24 @@ def effetto_sulle_decisioni(dati_anno, tabella, par, solver="auto", avanzamento=
     casi = {"Informazione perfetta": y_vero, "Persistenza": tabella["Persistenza"].to_numpy(),
             "Ridge": tabella["Ridge"].to_numpy()}
     giorni = len(y_vero) // 24
+    # Scorta di sicurezza: a fine giornata si cerca di lasciare nel serbatoio due giorni di fornitura minima,
+    # cosi' un giorno con poco vento non rende inammissibile il giorno dopo. Se la scorta piena non e'
+    # raggiungibile si prova con il 75%, 50%, 25% e infine senza scorta (orizzonte mobile con scorta "morbida").
+    scorta = 2 * (17.362 * K + 9.66) * par["ore_domanda_giornaliera"]
     risultati, passo, totale_passi = {}, 0, len(casi) * giorni
     for nome, p in casi.items():
-        livello, spento, totale = 0.0, False, 0.0
+        livello, spento, totale = scorta, False, 0.0
         for g in range(giorni):
             ore = slice(24 * g, 24 * g + 24)
             giorno = pd.DataFrame({"prezzo_EUR_MWh": p[ore],
                                    "fattore_capacita": fc[INIZIO_TEST + 24 * g: INIZIO_TEST + 24 * g + 24]})
-            piano, _ = ottimizza(giorno, par, livello_iniziale=livello, spento_all_inizio=spento, solver=solver)
+            for quota in (1.0, 0.75, 0.5, 0.25, 0.0):
+                piano, esito = ottimizza(giorno, par, livello_iniziale=livello, spento_all_inizio=spento,
+                                         livello_finale_min=quota * scorta, solver=solver)
+                if esito["soluzione_trovata"]:
+                    break
+            if not esito["soluzione_trovata"]:           # giorno senza piano ammissibile: analisi non valida
+                raise ValueError(f"nessun piano ammissibile per il giorno {g + 1} del periodo di test ({nome})")
             totale += profitto_vero(piano, y_vero[ore])
             livello = piano.serbatoio_kg.iloc[-1]        # il serbatoio passa al giorno dopo
             spento = piano.spento.iloc[-1] == 1          # e anche lo stato della macchina

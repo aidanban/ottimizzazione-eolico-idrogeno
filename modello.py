@@ -292,6 +292,11 @@ def _risolvi(crea_contenitore, dati, par, tempo_max_s, s0, spento_all_inizio, s_
         ris[colonna] = leggi[nome] if rilassato else [round(x) for x in leggi[nome]]
     if not rilassato:
         ris["stato"] = ris.apply(lambda r: "acceso" if r.acceso else ("standby" if r.standby else "spento"), axis=1)
+        # Avviamenti contati dagli stati (spento -> acceso), come nel vincolo V7. Se il costo di avviamento
+        # e' zero, y_avv non e' spinta a 0 dall'obiettivo e potrebbe valere 1 senza un vero avviamento.
+        prima_on = ris.acceso.shift(1, fill_value=0)
+        prima_sb = ris.standby.shift(1, fill_value=0 if spento_all_inizio else 1)
+        ris["riaccensione"] = ((ris.acceso == 1) & (prima_on == 0) & (prima_sb == 0)).astype(int)
     cH, c_rete, c_avv = p["cH"], p["c_rete"], p["c_avv"]
     ricavo_el = (ris.prezzo_EUR_MWh * ris.venduta_MWh).sum()
     ricavo_h2 = cH * ris.idrogeno_consegnato_kg.sum()
