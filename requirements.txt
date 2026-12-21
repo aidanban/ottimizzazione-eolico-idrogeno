@@ -1,0 +1,6 @@
+streamlit>=1.48
+pandas
+altair
+highspy
+scikit-learn
+gurobipy
